@@ -13,8 +13,21 @@ import (
 	"dns-cache/cache"
 )
 
-// maxRefreshPerCycle limita il lavoro di un singolo ciclo di refresh.
-const maxRefreshPerCycle = 500
+// maxRefreshPerCycle limita il lavoro di un singolo ciclo di refresh, che ne
+// fa refreshConcurrency alla volta.
+const (
+	maxRefreshPerCycle = 500
+	refreshConcurrency = 5
+)
+
+// Il primo ciclo parte subito all'avvio, senza tetto e con piu' richieste in
+// parallelo. Dopo una notte a PC spento tutte le abituali sono oltre max_age,
+// quindi miss: aspettando il primo tick (30s) e il tetto di 500 a ciclo, i
+// domini abituali chiesti dal browser appena aperto finivano all'upstream
+// (818 miss su 2747 in 5 giorni, quasi tutti fra 10 e 30s dall'avvio). Sono
+// gli stessi refresh che si farebbero comunque, solo tutti subito: con ~1250
+// abituali, 16 in parallelo e ~45ms l'uno, circa 4 secondi.
+const startupConcurrency = 16
 
 // Backoff esponenziale sulle entry che falliscono il refresh: restano
 // scadute, l'ordinamento le rimette in testa e senza backoff si riprovano a
@@ -77,17 +90,21 @@ func (rf *Refresher) loop() {
 	ticker := time.NewTicker(rf.interval)
 	defer ticker.Stop()
 
+	rf.refreshCycle(true)
+
 	for {
 		select {
 		case <-rf.stopCh:
 			return
 		case <-ticker.C:
-			rf.refreshCycle()
+			rf.refreshCycle(false)
 		}
 	}
 }
 
-func (rf *Refresher) refreshCycle() {
+// refreshCycle rinfresca le entry in scadenza; startup e' il ciclo
+// all'avvio, senza tetto e piu' parallelo (vedi startupConcurrency).
+func (rf *Refresher) refreshCycle(startup bool) {
 	snapshot := rf.cache.Snapshot()
 	if len(snapshot) == 0 {
 		return
@@ -97,17 +114,22 @@ func (rf *Refresher) refreshCycle() {
 	rf.pruneFailures(snapshot)
 	rf.pruneUnused(snapshot, now)
 
-	toRefresh, skippedCold, skippedBackoff := rf.selectCandidates(snapshot, now)
+	limit, concurrency, label := maxRefreshPerCycle, refreshConcurrency, ""
+	if startup {
+		limit, concurrency, label = 0, startupConcurrency, " (avvio)"
+	}
+
+	toRefresh, skippedCold, skippedBackoff := rf.selectCandidates(snapshot, now, limit)
 	if len(toRefresh) == 0 {
 		return
 	}
 
-	log.Printf("[refresher] refreshing %d/%d entries (%d non abituali, %d in backoff; top: %s %d hits)",
-		len(toRefresh), len(snapshot), skippedCold, skippedBackoff,
+	log.Printf("[refresher] refreshing%s %d/%d entries (%d non abituali, %d in backoff; top: %s %d hits)",
+		label, len(toRefresh), len(snapshot), skippedCold, skippedBackoff,
 		dns.TypeToString[toRefresh[0].QuestionType]+" "+toRefresh[0].QuestionName,
 		atomic.LoadUint64(&toRefresh[0].HitCount))
 
-	sem := make(chan struct{}, 5)
+	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 
 	for _, e := range toRefresh {
@@ -140,7 +162,9 @@ func (rf *Refresher) refreshCycle() {
 // fin li' la entry si serve comunque (oltre il TTL rinfrescandola in
 // background, vedi Cache.Get). Con TTL di 60s e max_age di 30 minuti un
 // dominio inattivo si rinfresca ogni 25-30 minuti invece che a ogni ciclo.
-func (rf *Refresher) selectCandidates(snapshot map[string]*cache.Entry, now time.Time) (toRefresh []*cache.Entry, skippedCold, skippedBackoff int) {
+//
+// limit e' il tetto di entry per ciclo, 0 = nessun tetto.
+func (rf *Refresher) selectCandidates(snapshot map[string]*cache.Entry, now time.Time, limit int) (toRefresh []*cache.Entry, skippedCold, skippedBackoff int) {
 	cfg := rf.cache.Config()
 
 	// La finestra di prefetch non puo' essere piu' stretta dell'intervallo
@@ -191,8 +215,8 @@ func (rf *Refresher) selectCandidates(snapshot map[string]*cache.Entry, now time
 		return atomic.LoadUint64(&cands[i].e.HitCount) > atomic.LoadUint64(&cands[j].e.HitCount)
 	})
 
-	if len(cands) > maxRefreshPerCycle {
-		cands = cands[:maxRefreshPerCycle]
+	if limit > 0 && len(cands) > limit {
+		cands = cands[:limit]
 	}
 
 	toRefresh = make([]*cache.Entry, len(cands))
@@ -216,7 +240,13 @@ func (rf *Refresher) refreshEntry(e *cache.Entry) {
 		return
 	}
 
-	if resp.Rcode != dns.RcodeSuccess {
+	// Un NXDOMAIN su una entry che era gia' NXDOMAIN non e' un guasto: e' la
+	// stessa risposta, e va salvata come una NOERROR. Scartandolo, la entry
+	// non si rinfrescava mai e si riprovava a ogni backoff (777 query inutili
+	// in 5 giorni, per esempio sull'hostname della macchina). Un NXDOMAIN al
+	// posto di una risposta positiva invece resta scartato.
+	stillNX := resp.Rcode == dns.RcodeNameError && e.Response.Rcode == dns.RcodeNameError
+	if resp.Rcode != dns.RcodeSuccess && !stillNX {
 		log.Printf("[refresher] refresh %s %s returned rcode %d, keeping old entry",
 			dns.TypeToString[e.QuestionType], e.QuestionName, resp.Rcode)
 		rf.noteFailure(key)

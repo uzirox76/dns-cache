@@ -56,7 +56,7 @@ func TestSelectCandidatesAbitualiVersoMaxAge(t *testing.T) {
 		c.LoadEntry(e)
 	}
 
-	scelte, nonAbituali, _ := rf.selectCandidates(c.Snapshot(), now)
+	scelte, nonAbituali, _ := rf.selectCandidates(c.Snapshot(), now, maxRefreshPerCycle)
 
 	selezionata := map[string]bool{}
 	for _, e := range scelte {
@@ -72,5 +72,86 @@ func TestSelectCandidatesAbitualiVersoMaxAge(t *testing.T) {
 	}
 	if len(scelte) > 0 && scelte[0].QuestionName != "corto-notte.test." {
 		t.Errorf("in testa %s, attesa la entry oltre la scadenza", scelte[0].QuestionName)
+	}
+}
+
+// Il ciclo all'avvio non ha tetto: dopo una notte tutte le abituali sono
+// oltre la scadenza e vanno rinfrescate subito, non 500 ogni 30 secondi.
+func TestSelectCandidatesSenzaTettoAllAvvio(t *testing.T) {
+	c := cache.New(cache.Config{
+		TTLMin: time.Minute, TTLMax: 24 * time.Hour, MaxEntries: 100,
+		MaxAge: 30 * time.Minute, KeepMinDays: 2, KeepWindowDays: 7,
+	})
+	rf := NewRefresher(c, nil, 30*time.Second)
+	now := time.Now()
+
+	for _, nome := range []string{"a.test.", "b.test.", "c.test."} {
+		e := &cache.Entry{
+			QuestionName: nome,
+			QuestionType: dns.TypeA,
+			Response:     new(dns.Msg),
+			StoredAt:     now.Add(-10 * time.Hour),
+			CachedTTL:    time.Minute,
+			ExpiresAt:    now.Add(-10*time.Hour + time.Minute),
+			HitCount:     1,
+		}
+		e.MarkUsed(now.AddDate(0, 0, -1))
+		e.MarkUsed(now)
+		c.LoadEntry(e)
+	}
+
+	if scelte, _, _ := rf.selectCandidates(c.Snapshot(), now, 2); len(scelte) != 2 {
+		t.Errorf("con tetto 2: %d entry, attese 2", len(scelte))
+	}
+	if scelte, _, _ := rf.selectCandidates(c.Snapshot(), now, 0); len(scelte) != 3 {
+		t.Errorf("senza tetto: %d entry, attese 3", len(scelte))
+	}
+}
+
+// Un NXDOMAIN dall'upstream rinnova una entry che era gia' NXDOMAIN, ma non
+// sostituisce una risposta positiva.
+func TestRefreshEntryNXDOMAIN(t *testing.T) {
+	addr := fakeUpstreamFunc(t, func(r *dns.Msg) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeNameError)
+		soa, _ := dns.NewRR("test. 3600 IN SOA ns.test. host.test. 1 7200 900 1209600 300")
+		m.Ns = []dns.RR{soa}
+		return m
+	})
+
+	c := cache.New(cache.Config{TTLMin: time.Minute, TTLMax: 24 * time.Hour, MaxEntries: 10})
+	rf := NewRefresher(c, NewResolver([]string{addr}, time.Second), 30*time.Second)
+	vecchio := time.Now().Add(-time.Hour)
+
+	for _, tc := range []struct {
+		nome      string
+		rcode     int
+		rinnovata bool
+	}{
+		{"assente.test.", dns.RcodeNameError, true},
+		{"esistente.test.", dns.RcodeSuccess, false},
+	} {
+		resp := new(dns.Msg)
+		resp.SetQuestion(tc.nome, dns.TypeA)
+		resp.Rcode = tc.rcode
+		c.LoadEntry(&cache.Entry{
+			QuestionName: tc.nome,
+			QuestionType: dns.TypeA,
+			Response:     resp,
+			StoredAt:     vecchio,
+			CachedTTL:    time.Minute,
+			ExpiresAt:    vecchio.Add(time.Minute),
+			HitCount:     1,
+		})
+		key := cache.Key(tc.nome, dns.TypeA)
+		rf.refreshEntry(c.Snapshot()[key])
+
+		e := c.Snapshot()[key]
+		if rinnovata := e.StoredAt.After(vecchio); rinnovata != tc.rinnovata {
+			t.Errorf("%s: rinnovata = %v, atteso %v", tc.nome, rinnovata, tc.rinnovata)
+		}
+		if e.Response.Rcode != tc.rcode {
+			t.Errorf("%s: rcode %d, atteso %d", tc.nome, e.Response.Rcode, tc.rcode)
+		}
 	}
 }

@@ -32,6 +32,20 @@ func (w *fakeWriter) Hijack()                     {}
 // query ricevute.
 func fakeUpstream(t *testing.T, delay time.Duration, queries *atomic.Int32) string {
 	t.Helper()
+	return fakeUpstreamFunc(t, func(r *dns.Msg) *dns.Msg {
+		queries.Add(1)
+		time.Sleep(delay)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR(r.Question[0].Name + " 300 IN A 192.0.2.1")
+		m.Answer = []dns.RR{rr}
+		return m
+	})
+}
+
+// fakeUpstreamFunc e' un upstream su 127.0.0.1 che risponde con reply.
+func fakeUpstreamFunc(t *testing.T, reply func(r *dns.Msg) *dns.Msg) string {
+	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -41,13 +55,7 @@ func fakeUpstream(t *testing.T, delay time.Duration, queries *atomic.Int32) stri
 		PacketConn:        pc,
 		NotifyStartedFunc: func() { close(started) },
 		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-			queries.Add(1)
-			time.Sleep(delay)
-			m := new(dns.Msg)
-			m.SetReply(r)
-			rr, _ := dns.NewRR(r.Question[0].Name + " 300 IN A 192.0.2.1")
-			m.Answer = []dns.RR{rr}
-			w.WriteMsg(m)
+			w.WriteMsg(reply(r))
 		}),
 	}
 	go srv.ActivateAndServe()
